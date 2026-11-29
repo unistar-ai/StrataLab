@@ -91,6 +91,8 @@ PROFILES_FILE = APP_DIR / "profiles.json"
 HISTORY_MAX = 300
 
 STRATA_CMD = ROOT / "Strata-data" / "terminal" / "current" / "bin" / "strata.cmd"
+PYTHON = ROOT / "Strata-data" / "terminal" / "current" / "python" / "python.exe"
+COMPONENTS = Path(os.environ["LOCALAPPDATA"]) / "Strata" / "components"
 DATA = ROOT / "Strata-data"
 FEED = ROOT / "feed"
 MODELS_ROOT = ROOT / "models"
@@ -101,6 +103,7 @@ PORT = 8765
 BASE = "http://127.0.0.1:8080"
 HF = "https://hf-mirror.com"
 HF_REPO = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
+VRAM_RESERVE_MIB = 500
 
 DEFAULT_PROFILES = {
     "fast": {
@@ -122,6 +125,18 @@ DEFAULT_PROFILES = {
         "speed": "实测 decode ~67 tok/s · 预填 ~1428 tok/s",
         "shard": ["Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 54817524224],
         "repo_dir": "IQ3_S",
+    },
+    "g8": {
+        "title": "Swift G8 DFlash2", "model_label": "Swift IQ3_S G8 · DFlash2",
+        "family": "swift", "model": "iq3_s_g8", "token_model": "swift-iq3_s",
+        "path": str(MODELS_ROOT / "Swift-IQ3_S_G8-launch"),
+        "served_id": "qwen3.8-flash-next-iq3_s_g8",
+        "ctx": 262144, "kv": "k8v4", "vision": "cpu", "parallel": 1,
+        "force_dflash2": True, "draft_conf": 0.8, "draft_spec": 8,
+        "desc": "Swift 1.5 IQ3_S G8，256K，DFlash2（conf 0.8 / spec 8），单请求与 CPU 视觉；Gated DeltaNet 注意力层为 Q8_0。",
+        "speed": "调优后实测 decode 中位 102 tok/s · 接受率约 96%",
+        "shard": ["Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 45126424416],
+        "repo_dir": "Swift-IQ3_S_G8",
     },
     "game": {
         "title": "35B-A3B Q4", "model_label": "Qwen3.6-35B-A3B · Q4",
@@ -146,6 +161,7 @@ JOBS = {}
 JOB_ORDER = []
 METRICS = deque(maxlen=300)
 LAST_ENGINE = {}
+DIRECT_SERVERS = []
 GATEWAY = GatewayService(APP_DIR)
 
 # Every subprocess call below runs a console tool (nvidia-smi / tasklist / strata.cmd).
@@ -391,7 +407,28 @@ def runtime_expert_vram(profile):
     return None
 
 
+def profile_vram_reserve(profile):
+    return VRAM_RESERVE_MIB
+
+
+def runtime_vram_reserve(profile):
+    config = ENGINE_LOGS / f"{profile['model']}-{int(profile.get('ctx', 262144)) // 1024}k.json"
+    try:
+        args = json.loads(config.read_text(encoding="utf-8-sig")).get("args") or []
+    except (OSError, ValueError, TypeError):
+        return None
+    for index, item in enumerate(args[:-1]):
+        if item == "--vram-reserve-mib":
+            try:
+                return int(args[index + 1])
+            except ValueError:
+                return None
+    return None
+
+
 def runtime_parallel(profile):
+    if profile.get("force_dflash2"):
+        return int(profile.get("parallel", 1))
     name = f"launch-{profile['model']}-{int(profile.get('ctx', 262144)) // 1024}k"
     path = Path(os.environ.get("APPDATA", "")) / "Strata" / "profiles" / f"{name}.json"
     try:
@@ -412,8 +449,10 @@ def profile_matches_runtime(profile, current):
         return False
     desired = profile_expert_vram(profile)
     actual = runtime_expert_vram(profile)
-    return (desired is None and actual is None) or (
-        desired is not None and actual is not None and abs(desired - actual) < 1e-6)
+    if not ((desired is None and actual is None) or (
+            desired is not None and actual is not None and abs(desired - actual) < 1e-6)):
+        return False
+    return profile_vram_reserve(profile) == runtime_vram_reserve(profile)
 
 
 def sync_gateway_slots(current=None):
@@ -467,12 +506,59 @@ def tail(path, n=80, grep=None):
     return lines[-n:]
 
 
-def stop_engine():
+def listener_pid(port=8080):
+    """PID listening on the engine port, or None. The direct `serve.server` launcher keeps
+    no launch-*.json marker, so `strata launch --stop` cannot find it after a restart."""
+    try:
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True,
+                             timeout=15, creationflags=NOWINDOW).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0] == "TCP" and parts[1].endswith(f":{port}") \
+                and parts[3] == "LISTENING":
+            try:
+                return int(parts[4])
+            except ValueError:
+                return None
+    return None
+
+
+def stop_engine(cancel=None):
+    """Stop whatever serves 8080. `cancel` (a threading.Event) only cuts short the waiting,
+    not the kill already sent: a half-stopped engine is worse than a stopped one."""
+    for proc in list(DIRECT_SERVERS):
+        if proc.poll() is None:
+            try:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, timeout=60, creationflags=NOWINDOW)
+            except Exception:
+                pass
+    DIRECT_SERVERS[:] = [proc for proc in DIRECT_SERVERS if proc.poll() is None]
     try:
         subprocess.run([str(STRATA_CMD), "launch", "--stop"], capture_output=True,
                        timeout=120, creationflags=NOWINDOW)
     except Exception:
         pass
+    for _ in range(6):
+        if not health(2):
+            return True
+        if cancel is not None and cancel.is_set():
+            return False
+        time.sleep(1)
+    pid = listener_pid()
+    if pid:
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                           timeout=60, creationflags=NOWINDOW)
+        except Exception:
+            pass
+        for _ in range(10):
+            if not health(2):
+                return True
+            time.sleep(1)
+    return not health(2)
 
 
 RE_PROMPT = re.compile(
@@ -628,14 +714,73 @@ def stat_block(c):
     }
 
 
+ALLLOG = {"files": {}, "stat": None, "at": 0.0}
+ALLLOG_TTL = 2.0
+ALLLOG_LOCK = threading.Lock()
+
+
+def count_log_text(text):
+    c = blank_counters()
+    for m in RE_REQUEST.finditer(text):
+        g = m.groups()
+        c["requests"] += 1
+        c["prompt"] += int(g[0])
+        c["reused"] += int(g[1])
+        c["read"] += int(g[2])
+        c["prompt_ms"] += int(g[3])
+        c["gen"] += int(g[5])
+        c["gen_ms"] += int(g[6])
+        c["draft_ok"] += int(g[8] or 0)
+        c["draft_all"] += int(g[9] or 0)
+    return c
+
+
+def scan_all_logs():
+    """Sum every profile's engine log: the only place that also sees direct 8080 traffic."""
+    now = time.time()
+    with ALLLOG_LOCK:
+        if ALLLOG["stat"] is not None and now - ALLLOG["at"] < ALLLOG_TTL:
+            return ALLLOG["stat"]
+        seen = set()
+        total = blank_counters()
+        for f in sorted(ENGINE_LOGS.glob("*.engine.log")):
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            key = (st.st_mtime_ns, st.st_size)
+            hit = ALLLOG["files"].get(f.name)
+            if hit and hit[0] == key:
+                row = hit[1]
+            else:
+                try:
+                    row = count_log_text(f.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    continue
+                ALLLOG["files"][f.name] = (key, row)
+            seen.add(f.name)
+            for k in COUNTERS:
+                total[k] += row[k]
+        for name in list(ALLLOG["files"]):
+            if name not in seen:
+                del ALLLOG["files"][name]
+        ALLLOG.update(stat=total, at=now)
+        return total
+
+
 def stats_payload():
     scan_engine_log()
+    hist = scan_all_logs()
+    with ALLLOG_LOCK:
+        files, hist = len(ALLLOG["files"]), stat_block(hist)
     with LOG_LOCK:
         return {
             "log": Path(LOGSTAT["path"]).name if LOGSTAT["path"] else "",
             "run_started": LOGSTAT["run_started"],
             "run": stat_block(LOGSTAT["run"]),
             "all": stat_block(LOGSTAT["all"]),
+            "history": hist,
+            "history_files": files,
             "expert": dict(LOGSTAT["expert"]),
             "last": LOGSTAT["last"],
             "warnings": LOGSTAT["warnings"],
@@ -1352,6 +1497,81 @@ def read_history(n=30):
 
 # ---------------------------------------------------------------- start / stop
 
+def latest_component(kind):
+    root = COMPONENTS / kind
+    candidates = [item for item in root.iterdir() if item.is_dir()]
+    if not candidates:
+        raise RuntimeError(f"找不到 {kind} 组件")
+    return max(candidates, key=lambda item: tuple(
+        int(value) for value in re.findall(r"\d+", item.name)[:4]))
+
+
+def direct_server_config(pid, profile):
+    control = latest_component("control")
+    engine = latest_component("engine")
+    pack = DATA / "packs" / "swift-iq3_s"
+    shard1 = Path(profile["path"]) / profile["shard"][0]
+    mmproj = Path(profile["path"]) / "mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf"
+    expert_profile = control / "data" / "expert-profile.bin"
+    for path in (pack, shard1, mmproj, expert_profile):
+        if not path.exists():
+            raise RuntimeError(f"缺少 {path}")
+    ctx = int(profile.get("ctx", 262144))
+    config_path = ENGINE_LOGS / f"{profile['model']}-{ctx // 1024}k.json"
+    config = {
+        "exe": "component:strata-engine",
+        "args": ["--pack", str(pack), "--native", str(shard1), "--ple-gguf", str(shard1),
+                 "--expert-profile", str(expert_profile), "--expert-cache", "auto",
+                 "--prefill", "auto", "--max-context", str(ctx), "--kv", profile.get("kv") or "k8v4",
+                 "--vision", "--vram-reserve-mib", str(VRAM_RESERVE_MIB)],
+        "cwd": str(control),
+        "tokenizer": str(pack / "tokenizer"),
+        "model_name": profile["served_id"],
+        "log": str(engine_log_for(pid)),
+        "lib_dirs": [],
+        "port": 8080,
+        "gpu": 0,
+        "gpus_asked": True,
+        "vision": {"exe": str(engine / "strata-vision.exe"), "mmproj": str(mmproj),
+                   "model": str(shard1), "gpu": False, "max_tokens": 300, "threads": 8},
+        "host": "127.0.0.1",
+        "open_browser": False,
+        "drafting": "dflash2",
+        "user_args": ["--vram-reserve-mib", str(VRAM_RESERVE_MIB),
+                      "--draft-conf", f"{float(profile.get('draft_conf', 0.8)):g}",
+                      "--spec", str(int(profile.get('draft_spec', 8)))],
+        "env": {"STRATA_ADAPT_ASYNC": "1"},
+    }
+    config_path.write_text(json.dumps(config, ensure_ascii=False, indent=1), encoding="utf-8")
+    args = [str(PYTHON), "-m", "serve.server", "--engine", "strata",
+            "--config", str(config_path), "--port", "8080"]
+    return args, control
+
+
+SWITCH_SERIAL = threading.Lock()
+
+
+def cancel_switch(job, proc, pid, previous):
+    """Cancel an in-flight profile switch: kill the half-started loader, then put the
+    previous engine back so the machine is not left serving nothing."""
+    if proc is not None and proc.poll() is None:
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True, timeout=60, creationflags=NOWINDOW)
+        except Exception:
+            pass
+    restore = None
+    if previous and not health(2):
+        restore = next((key for key, profile in PROFILES.items()
+                        if engine_model_id(profile) == previous.get("model")), None)
+    finish(job, "cancelled",
+           "已取消切换" + (f"，正在恢复 {previous.get('model')}" if restore else ""))
+    append_history({"kind": "start", "profile": pid, "ok": False, "note": "已取消切换"})
+    if restore and restore != pid:
+        log_ui("switch cancelled: restoring %s" % previous.get("model"))
+        start_engine(restore, force=True)
+
+
 def start_engine(pid, force=False):
     p = PROFILES[pid]
     h = health()
@@ -1371,23 +1591,54 @@ def start_engine(pid, force=False):
     cleaned = clean_stale_markers()
 
     def run():
-        if h:
-            log_ui("switching: stopping %s first" % h.get("model"))
-            stop_engine()
-            for _ in range(60):                 # 51 GB of experts takes a moment to unload
-                if not health():
-                    break
-                time.sleep(1)
-            log_ui("switching: previous engine %s" % ("stopped" if not health() else "STILL UP"))
-        args = [str(STRATA_CMD), "launch",
-                "--model-path", p["path"], "--family", p["family"], "--model", p["model"],
-                "--data-dir", str(DATA), "--context", str(int(p.get("ctx", 262144))),
-                "--vision", p.get("vision", "cpu"),
-                "--parallel", str(int(p.get("parallel", 1))),
-                "--tune", "skip", "--feed", str(FEED), "--access", "local",
-                "--port", "8080", "--no-tui", "--yes"] + list(p.get("extra") or [])
-        if p.get("kv"):
-            args += ["--kv", p["kv"]]
+        if not SWITCH_SERIAL.acquire(timeout=900):
+            finish(job, "failed", "另一个切换长时间没有结束")
+            return
+        try:
+            switch()
+        finally:
+            SWITCH_SERIAL.release()
+
+    def switch():
+        live = health()
+        if live and profile_matches_runtime(p, live):
+            finish(job, "ready", "引擎已在运行")
+            return
+        if live:
+            log_ui("switching: stopping %s first" % live.get("model"))
+            if not stop_engine(job["cancel"]):
+                if job["cancel"].is_set():
+                    finish(job, "cancelled", "已取消切换：旧引擎已停止，请重新启动需要的档位")
+                    append_history({"kind": "start", "profile": pid, "ok": False,
+                                    "note": "已取消切换"})
+                else:
+                    finish(job, "failed", "旧引擎没有停下来，切换中止：8080 仍被占用")
+                    append_history({"kind": "start", "profile": pid, "ok": False,
+                                    "note": "旧引擎未能停止"})
+                return
+            log_ui("switching: previous engine stopped")
+        if job["cancel"].is_set():
+            finish(job, "cancelled", "已取消切换")
+            append_history({"kind": "start", "profile": pid, "ok": False, "note": "已取消切换"})
+            return
+        if p.get("force_dflash2"):
+            try:
+                args, launch_cwd = direct_server_config(pid, p)
+            except (OSError, RuntimeError, ValueError) as exc:
+                finish(job, "failed", f"G8 DFlash2 配置失败：{exc}")
+                return
+        else:
+            launch_cwd = None
+            args = [str(STRATA_CMD), "launch",
+                    "--model-path", p["path"], "--family", p["family"], "--model", p["model"],
+                    "--data-dir", str(DATA), "--context", str(int(p.get("ctx", 262144))),
+                    "--vision", p.get("vision", "cpu"),
+                    "--parallel", str(int(p.get("parallel", 1))),
+                    "--tune", "skip", "--feed", str(FEED), "--access", "local",
+                    "--port", "8080", "--no-tui", "--yes"] + list(p.get("extra") or []) + [
+                    "--set", f"vram-reserve-mib={VRAM_RESERVE_MIB}"]
+            if p.get("kv"):
+                args += ["--kv", p["kv"]]
         log_path = LOGS / f"launch-{pid}-{int(time.time())}.log"
         log = open(log_path, "w", encoding="utf-8")
         env = dict(os.environ, HF_ENDPOINT=HF)
@@ -1396,13 +1647,16 @@ def start_engine(pid, force=False):
         # first console API it touches makes Windows allocate a *visible* one — that is the
         # black "strata.py launch ..." window that used to pop up on every start.
         proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=env,
+                                cwd=str(launch_cwd) if launch_cwd else None,
                                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | NOWINDOW)
+        if p.get("force_dflash2"):
+            DIRECT_SERVERS.append(proc)
         job["proc"] = proc
         timeout_s = 900 if p.get("family") == "qwen36" else 300
         deadline = time.time() + timeout_s
         while time.time() < deadline:
             if job["cancel"].is_set():
-                finish(job, "cancelled", "已放弃等待（引擎可能仍在启动）")
+                cancel_switch(job, proc, pid, h)
                 return
             code = proc.poll()
             if code is not None and code != 0:
@@ -1413,7 +1667,7 @@ def start_engine(pid, force=False):
                                 "note": detail.splitlines()[-1][:200] if detail else ""})
                 return
             hh = health()
-            if hh and hh.get("loaded"):
+            if hh and hh.get("loaded") and engine_model_id(p) == hh.get("model"):
                 note = f"{hh.get('model')} · {hh.get('max_context', 0)//1024}K"
                 if cleaned:
                     note += f" · 清理 {cleaned} 个 stale 标记"
@@ -1458,7 +1712,9 @@ def model_catalog():
 
 
 def ensure_engine_model(served_id):
-    with MODEL_SWITCH_LOCK:
+    if not MODEL_SWITCH_LOCK.acquire(timeout=830):
+        raise RuntimeError("另一个模型切换仍在进行，请稍后重试")
+    try:
         pid = next((key for key, profile in PROFILES.items()
                     if profile.get("served_id") == served_id), None)
         if pid is None:
@@ -1474,6 +1730,8 @@ def ensure_engine_model(served_id):
         timeout_s = 930 if profile.get("family") == "qwen36" else 330
         deadline = time.time() + timeout_s
         while time.time() < deadline:
+            if job["cancel"].is_set():
+                raise RuntimeError("模型切换已取消")
             current = health()
             if profile_matches_runtime(profile, current):
                 sync_gateway_slots(current)
@@ -1482,6 +1740,8 @@ def ensure_engine_model(served_id):
                 raise RuntimeError(job.get("detail") or "模型加载失败")
             time.sleep(0.5)
         raise TimeoutError("模型加载超时")
+    finally:
+        MODEL_SWITCH_LOCK.release()
 
 
 def set_low_resource(enabled):
@@ -1524,8 +1784,15 @@ def set_low_resource(enabled):
     return GATEWAY.public()
 
 
+def gateway_model_guard(served_id):
+    """A request naming another profile switches to it, serialized behind MODEL_SWITCH_LOCK;
+    a failed switch raises instead of leaving the request waiting on a model that never loads."""
+    ensure_engine_model(served_id)
+    return served_id
+
+
 GATEWAY.models = model_catalog
-GATEWAY.on_switch = ensure_engine_model
+GATEWAY.on_switch = gateway_model_guard
 REQUEST_TOKEN_COUNTER = TokenCounter(DATA / "packs", DATA / "terminal" / "current" / "tools",
                                      DATA / "terminal" / "current" / "serve")
 
@@ -1790,6 +2057,7 @@ class Handler(BaseHTTPRequestHandler):
                                  "repo_dir": p.get("repo_dir"),
                                  "active": profile_matches_runtime(p, h)})
             return self.reply({"health": h, "vram": vram(), "ram_free_gb": ram_free_gb(),
+                               "pricing": GATEWAY.pricing_public(),
                                "ram_total_gb": mem_stats()[1],
                                "page": {k: LAST_BEAT.get(k) for k in ("w", "h", "dpr", "sw", "sh")},
                                "profiles": profiles, "jobs": recent_jobs(6),

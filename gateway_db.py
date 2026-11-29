@@ -12,6 +12,8 @@ import threading
 import time
 from pathlib import Path
 
+from pricing import LEGACY_PRICING, LEGACY_PRICING_ID, QUOTA_PRICING, cost as pricing_cost
+
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS requests (
         id TEXT PRIMARY KEY,
@@ -32,6 +34,9 @@ SCHEMA = (
         total_tokens INTEGER,
         cost_cny REAL,
         cost_usd REAL,
+        pricing_id TEXT,
+        pricing_version TEXT,
+        pricing_json TEXT,
         stream INTEGER,
         error TEXT
     )""",
@@ -58,7 +63,7 @@ SCHEMA = (
 FIELDS = ("id", "ts", "key_id", "key_name", "route", "method", "model", "requested_model",
           "low_resource", "status", "ms", "context_tokens", "prompt_tokens",
           "completion_tokens", "cached_tokens", "total_tokens", "cost_cny", "cost_usd",
-          "stream", "error")
+          "pricing_id", "pricing_version", "pricing_json", "stream", "error")
 
 
 class Store:
@@ -78,7 +83,22 @@ class Store:
                 self.conn.execute("VACUUM")
             for statement in SCHEMA:
                 self.conn.execute(statement)
+            self._migrate_pricing()
             self.conn.commit()
+
+    def _migrate_pricing(self):
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(requests)")}
+        for name, sql_type in (("pricing_id", "TEXT"), ("pricing_version", "TEXT"),
+                               ("pricing_json", "TEXT")):
+            if name not in columns:
+                self.conn.execute(f"ALTER TABLE requests ADD COLUMN {name} {sql_type}")
+        snapshot = json.dumps(LEGACY_PRICING, ensure_ascii=False, separators=(",", ":"))
+        rows = self.conn.execute("SELECT id FROM requests WHERE pricing_id IS NULL").fetchall()
+        for row in rows:
+            self.conn.execute(
+                "UPDATE requests SET pricing_id = ?, pricing_version = ?, pricing_json = ? "
+                "WHERE id = ?",
+                (LEGACY_PRICING_ID, LEGACY_PRICING["version"], snapshot, row["id"]))
 
     # ------------------------------------------------------------------ writes
     def add(self, row, content=None):
@@ -151,6 +171,50 @@ class Store:
             images = self.conn.execute("SELECT COUNT(*) FROM images").fetchone()[0]
             size = self.conn.execute("SELECT COALESCE(SUM(size), 0) FROM images").fetchone()[0]
         return {"requests": requests, "contents": contents, "images": images, "image_bytes": size}
+
+    def audit_totals(self):
+        """Daily/global sums rebuilt from immutable token facts and row price snapshots."""
+        days, key_days = {}, {}
+        total_requests = total_tokens = 0
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT ts, key_id, status, prompt_tokens, cached_tokens, completion_tokens, "
+                "total_tokens, cost_cny, cost_usd FROM requests ORDER BY ts").fetchall()
+        for row in rows:
+            day_name = time.strftime("%Y-%m-%d", time.localtime(row["ts"] or 0))
+            tokens = int(row["total_tokens"] or 0)
+            total_requests += 1
+            total_tokens += tokens
+            day = days.setdefault(day_name, {
+                "requests": 0, "rejected": 0, "tokens": 0, "cost_cny": 0.0,
+                "cost_usd": 0.0, "quota_cost_cny": 0.0, "quota_cost_usd": 0.0})
+            day["requests"] += 1
+            day["rejected"] += int((row["status"] or 0) >= 400)
+            day["tokens"] += tokens
+            day["cost_cny"] += float(row["cost_cny"] or 0)
+            day["cost_usd"] += float(row["cost_usd"] or 0)
+            day["quota_cost_cny"] += pricing_cost(row["prompt_tokens"], row["cached_tokens"],
+                                                  row["completion_tokens"], "CNY", QUOTA_PRICING)
+            day["quota_cost_usd"] += pricing_cost(row["prompt_tokens"], row["cached_tokens"],
+                                                  row["completion_tokens"], "USD", QUOTA_PRICING)
+            key_id = row["key_id"]
+            if key_id and key_id != "—":
+                key_day = key_days.setdefault(key_id, {}).setdefault(day_name, {
+                    "requests": 0, "rejected": 0, "tokens": 0, "cost_cny": 0.0,
+                    "cost_usd": 0.0, "quota_cost_cny": 0.0, "quota_cost_usd": 0.0})
+                key_day["requests"] += 1
+                key_day["rejected"] += int((row["status"] or 0) >= 400)
+                key_day["tokens"] += tokens
+                key_day["cost_cny"] += float(row["cost_cny"] or 0)
+                key_day["cost_usd"] += float(row["cost_usd"] or 0)
+                key_day["quota_cost_cny"] += pricing_cost(
+                    row["prompt_tokens"], row["cached_tokens"], row["completion_tokens"],
+                    "CNY", QUOTA_PRICING)
+                key_day["quota_cost_usd"] += pricing_cost(
+                    row["prompt_tokens"], row["cached_tokens"], row["completion_tokens"],
+                    "USD", QUOTA_PRICING)
+        return {"days": days, "key_days": key_days,
+                "total_requests": total_requests, "total_tokens": total_tokens}
 
     # ------------------------------------------------------------------ prune
     def prune(self, text_days, max_rows, image_days, image_max_bytes):
@@ -282,6 +346,7 @@ class Store:
                     "VALUES (?, ?, ?, ?, ?)",
                     (request_id, name, mime, len(raw), sqlite3.Binary(raw)))
                 stored += 1
+            self._migrate_pricing()
             self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         return {"requests": len(requests), "contents": len(contents),
                 "images": stored, "images_found": len(images), "orphan_images": orphans}

@@ -357,8 +357,9 @@
       <div class="tools">
         <span class="mute" id="stats-src">—</span>
         <div class="seg" id="scope-seg">
-          <button class="on" data-scope="run">本次运行</button>
-          <button data-scope="all">全部</button>
+          <button class="on" data-scope="history">全部档位</button>
+          <button data-scope="all">本档位</button>
+          <button data-scope="run">本次运行</button>
         </div>
       </div>
     </div>
@@ -847,7 +848,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const S = { status:null, stats:null, conn:null, meta:null, metrics:null,
-            scope:"run", tab:"dash", activeJob:null, poll:null, jobs:[],
+            scope:"history", tab:"dash", activeJob:null, poll:null, jobs:[],
             chatBusy:false, histItems:null };
 const TERM = { obj:null, fit:null, seq:0, timer:null, kind:"cmd" };
 const LIVE = { inFlight:false };
@@ -1128,17 +1129,55 @@ async function loadStats(){
   } catch (e) { /* first paint can race the server */ }
 }
 
-// DeepSeek Flash official peak prices per 1M tokens, checked 2026-10-24.
-// USD: https://api-docs.deepseek.com/quick_start/pricing
-// CNY: https://api-docs.deepseek.com/zh-cn/quick_start/pricing (off-peak is half price).
-const DEEPSEEK_FLASH_PEAK = {
-  usd: { cacheHit:0.006, cacheMiss:0.3, output:1.2 },
-  cny: { cacheHit:0.04, cacheMiss:2, output:8 },
+// API-equivalent price presets per 1M tokens. This card is an estimate only;
+// Gateway quota accounting below stays on its own configured cost basis.
+const API_PRICE_PRESETS = {
+  qwen38_cn: {
+    label:"Qwen3.8-Flash 北京", short:"Qwen 北京",
+    usd:{ cacheHit:0.014, cacheMiss:0.113, output:0.382 },
+    cny:{ cacheHit:0.1, cacheMiss:0.8, output:2.7 },
+  },
+  qwen38_intl: {
+    label:"Qwen3.8-Flash 国际", short:"Qwen 国际",
+    usd:{ cacheHit:0.016, cacheMiss:0.15, output:0.47 },
+    cny:{ cacheHit:0.117, cacheMiss:1.094, output:3.427 },
+  },
+  deepseek_peak: {
+    label:"DeepSeek V4.1 Flash 高峰", short:"DeepSeek 高峰",
+    usd:{ cacheHit:0.006, cacheMiss:0.3, output:1.2 },
+    cny:{ cacheHit:0.04, cacheMiss:2, output:8 },
+  },
+  deepseek_offpeak: {
+    label:"DeepSeek V4.1 Flash 闲时", short:"DeepSeek 闲时",
+    usd:{ cacheHit:0.003, cacheMiss:0.15, output:0.6 },
+    cny:{ cacheHit:0.02, cacheMiss:1, output:4 },
+  },
 };
-function deepseekSavings(d, prices){
+function apiPriceId(){
+  const saved = S.status && S.status.pricing && S.status.pricing.estimate_pricing;
+  return API_PRICE_PRESETS[saved] ? saved : "qwen38_cn";
+}
+function apiSavings(d, prices){
   const prompt = Number(d.prompt) || 0, reused = Number(d.reused) || 0;
   const uncached = Math.max(0, prompt - reused), generated = Number(d.gen) || 0;
   return (reused * prices.cacheHit + uncached * prices.cacheMiss + generated * prices.output) / 1e6;
+}
+function apiPriceOptions(selected){
+  return Object.keys(API_PRICE_PRESETS).map(id =>
+    '<option value="' + id + '"' + (id === selected ? " selected" : "") + ">"
+      + esc(API_PRICE_PRESETS[id].label) + "</option>").join("");
+}
+async function setApiPrice(id){
+  if (!API_PRICE_PRESETS[id]) return;
+  try {
+    const r = await api("/api/gateway", { method:"POST", body:JSON.stringify({ estimate_pricing:id }) });
+    if (!S.status) S.status = {};
+    S.status.pricing = { estimate_pricing:r.gateway.estimate_pricing,
+                         quota_pricing:r.gateway.quota_pricing,
+                         presets:r.gateway.pricing_presets };
+    renderStats();
+    toast("估算基准已切换为 " + API_PRICE_PRESETS[id].label);
+  } catch (e){ toast(e.message, true); }
 }
 function usd(n){ return "$" + n.toFixed(n > 0 && n < 0.1 ? 3 : 2); }
 function cny(n){ return "¥" + n.toFixed(n > 0 && n < 0.1 ? 3 : 2); }
@@ -1146,9 +1185,19 @@ function renderStats(){
   const st = S.stats;
   if (!st) return;
   const d = st[S.scope] || st.run;
-  const savingsUsd = deepseekSavings(d, DEEPSEEK_FLASH_PEAK.usd);
-  const savingsCny = deepseekSavings(d, DEEPSEEK_FLASH_PEAK.cny);
-  $("stats-src").textContent = st.log ? st.log + " · " + d.requests + " 次请求" : "没有引擎日志";
+  const priceId = apiPriceId(), preset = API_PRICE_PRESETS[priceId];
+  const savingsUsd = apiSavings(d, preset.usd);
+  const savingsCny = apiSavings(d, preset.cny);
+  const priceTitle = preset.label + " 官方价（每百万 tokens）："
+    + "美元 命中输入 $" + preset.usd.cacheHit + "、未命中输入 $" + preset.usd.cacheMiss + "、输出 $" + preset.usd.output
+    + "；人民币 命中输入 " + preset.cny.cacheHit + " 元、未命中输入 " + preset.cny.cacheMiss + " 元、输出 " + preset.cny.output + " 元。"
+    + "两种货币分别按官方报价，不用汇率换算。仅为 API 等价估算，不含硬件、电费及其他费用。";
+  if (S.scope === "history") {
+    $("stats-src").textContent = "全部 " + (st.history_files || 0) + " 个引擎日志 · "
+      + d.requests + " 次请求（含直连 8080）";
+  } else {
+    $("stats-src").textContent = st.log ? st.log + " · " + d.requests + " 次请求" : "没有引擎日志";
+  }
   $("kpi-main").innerHTML =
     '<div class="kpi"><div class="k">已处理 token</div><div class="v">' + compact(d.prompt) + "</div>" +
       '<div class="s">提示词 ' + compact(d.prompt) + " + 生成 " + compact(d.gen) + " = " + compact(d.tokens) + "</div></div>" +
@@ -1157,12 +1206,14 @@ function renderStats(){
     '<div class="kpi"><div class="k">缓存效率</div><div class="v">' +
       (d.cache_eff === null ? "—" : num(d.cache_eff) + "<small>%</small>") + "</div>" +
       '<div class="s">复用 / 全部提示词 token</div></div>' +
-    '<div class="kpi" title="DeepSeek Flash 官方峰值价。美元：命中输入 $0.006/M、未命中输入 $0.3/M、输出 $1.2/M；人民币：命中输入 0.04元/M、未命中输入 2元/M、输出 8元/M。非峰值减半；两种货币分别按官方报价计算，不用汇率换算。仅为 API 等价估算，不含硬件、电费及其他费用。">' +
-      '<div class="k">估算节省（DeepSeek）</div><div class="v">' + usd(savingsUsd)
+    '<div class="kpi" title="' + esc(priceTitle) + '">' +
+      '<div class="k">API 等价节省</div><div class="v">' + usd(savingsUsd)
         + ' / ' + cny(savingsCny) + "</div>" +
-      '<div class="s">Flash 官方峰值价 · 非实际账单</div></div>';
+      '<div class="s"><select onchange="setApiPrice(this.value)" style="max-width:150px;padding:1px 3px;font-size:11px">'
+        + apiPriceOptions(priceId) + '</select> · 非实际账单</div></div>';
 
-  $("speed-hint").textContent = S.scope === "run" ? "本次引擎运行" : "该日志里的全部请求";
+  $("speed-hint").textContent = S.scope === "run" ? "本次引擎运行"
+    : S.scope === "history" ? "所有档位的引擎日志（含直连）" : "该日志里的全部请求";
   $("speed").innerHTML =
     '<div><div class="k">预填速度（不含缓存）</div><div class="v">' + num(d.prefill_tps) + "<small>tok/s</small></div>" +
       '<div class="s">' + compact(d.read) + " token 实算</div></div>" +
@@ -1512,12 +1563,13 @@ function renderChatStats(){
   if (!s) return;
   const eng = s.engine || {}, st = S.stats;
   const d = st && (st[S.scope] || st.run);
+  const scopeLabel = S.scope === "run" ? "本次运行" : S.scope === "history" ? "全部档位" : "本档位";
   $("chat-stats").innerHTML =
     '<b>引擎</b><span class="mono">' + (s.health ? esc(s.health.model) : "未运行") + "</span>" +
     "<b>上下文</b><span>" + (s.health ? Math.round(s.health.max_context/1024) + "K" : "—") + "</span>" +
     "<b>decode</b><span>" + (eng.decode_tps === null || eng.decode_tps === undefined ? "—" : num(eng.decode_tps) + " tok/s") + "</span>" +
     "<b>缓存命中</b><span>" + (eng.cache_hit === null || eng.cache_hit === undefined ? "—" : num(eng.cache_hit) + "%") + "</span>" +
-    "<b>本页累计</b><span>" + (d ? d.requests + " 次请求" : "—") + "</span>";
+    "<b>" + scopeLabel + "</b><span>" + (d ? d.requests + " 次请求" : "—") + "</span>";
 }
 $("chat-input").addEventListener("keydown", e => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendChat(); }
@@ -1700,11 +1752,12 @@ function renderGateway(data){
   state.innerHTML = '<i class="dot ' + (g.running ? "ok" : "err") + '"></i><span>'
     + (g.running ? "运行中" : (g.enabled ? "启动失败" : "未启用")) + "</span>";
   const selected = (data.keys || []).find(k => k.id === data.selected_key);
+  const priceLabel = ((g.pricing_presets || []).find(p => p.id === g.estimate_pricing) || {}).label || g.estimate_pricing;
   const kpi = (label, value, sub) => '<div class="kpi"><div class="k">' + label
     + '</div><div class="v">' + value + '</div><div class="s">' + sub + "</div></div>";
   $("gateway-kpis").innerHTML =
     kpi("今日请求", compact(today.requests), selected ? "按 " + esc(selected.name) + " 筛选" : "累计 " + compact(data.total_requests)) +
-    kpi("今日 tokens", compact(today.tokens), "DeepSeek 峰价 " + cny(today.cost_cny || 0) + " / " + usd(today.cost_usd || 0)) +
+    kpi("今日 tokens", compact(today.tokens), esc(priceLabel) + " · 请求时价 " + cny(today.cost_cny || 0) + " / " + usd(today.cost_usd || 0)) +
     kpi("今日拒绝", compact(today.rejected), "鉴权 / 限额 / 上游错误") +
     kpi("当前请求", nf(g.active), "并发 " + nf(g.active) + "/" + nf(g.max_active || 1)
       + " · 排队 " + nf(g.waiting) + " · 短 " + compact((g.waiting_tokens || {}).short || 0)
@@ -1743,13 +1796,15 @@ function renderGateway(data){
       const keyName = it.key_name && it.key_name !== "—" ? it.key_name : (names[it.key_id] || it.key_id);
       const modelTitle = it.requested_model && it.requested_model !== it.model
         ? it.requested_model + " → " + it.model : (it.model || "");
+      const priceTitle = it.pricing_id
+        ? it.pricing_id + " · " + (it.pricing_version || "未标版本") : "旧记录（无价格快照）";
       return '<tr><td class="mono">' + new Date(it.ts * 1000).toLocaleString("zh-CN", { hour12:false })
         + '</td><td>' + esc(keyName) + '<div class="mute mono">' + esc(it.key_id) + '</div></td>'
         + '<td class="mono" title="' + esc(modelTitle) + '">' + esc(it.route) + (it.stream ? " · SSE" : "")
         + (it.low_resource ? " · 低占用" : "")
         + '</td><td class="' + (ok ? "okc" : "errc") + '" title="' + esc(it.error || "") + '">' + it.status
         + '</td><td>' + nf(it.ms) + ' ms</td><td>' + compact(it.total_tokens)
-        + '<div class="mute">' + (it.context_tokens ? "ctx " + compact(it.context_tokens) + " · " : "")
+        + '<div class="mute" title="' + esc(priceTitle) + '">' + (it.context_tokens ? "ctx " + compact(it.context_tokens) + " · " : "")
         + cny(it.cost_cny || 0) + ' / ' + usd(it.cost_usd || 0) + '</div></td>'
         + '<td>' + (g.store_content && it.route !== "/v1/models" ? '<button class="mini" onclick="viewGatewayContent(\'' + it.id + '\')">查看</button>' : "—") + '</td></tr>';
     }).join("") : '<tr><td colspan="7" class="note">还没有请求</td></tr>');

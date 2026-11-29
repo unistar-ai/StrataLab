@@ -67,7 +67,7 @@ Chromium 看到的是 1920×1040 DIP、`devicePixelRatio=2`，所以 1400×940 �
 
 | 页签 | 内容 |
 |---|---|
-| **概览** | 服务统计（已处理 / 复用 token、缓存效率，可切「本次运行 / 全部」）、平均速度（预填 / 生成 / MTP 投机命中）、API 端点（一键复制）、客户端接入清单、引擎信息卡（模型 / 上下文 / 槽位 / 采样 / 显存 / 内存）、5 分钟趋势、最近任务 |
+| **概览** | 服务统计（已处理 / 复用 token、缓存效率，可切「全部档位 / 本档位 / 本次运行」）、平均速度（预填 / 生成 / MTP 投机命中）、API 端点（一键复制）、客户端接入清单、引擎信息卡（模型 / 上下文 / 槽位 / 采样 / 显存 / 内存）、5 分钟趋势、最近任务 |
 | **模型** | 游戏低占用模式开关、模型卡片（就绪度按真实字节）、磁盘扫描（`models` 下所有 gguf 目录、大小、是否残留分片）、补分片（hf-mirror 续传，写 `*.labpart`，字节校验通过才改名） |
 | **终端** | 内置真终端（Windows ConPTY + xterm.js）：cmd / PowerShell / pi / Python 四个入口，直接在里面敲命令、跑 pi 的 TUI |
 | **调试** | 本机 SSH（`127.0.0.1:2222`，仅密钥）。Kimi Code 用远程环境，Cursor CLI 连上后运行 `agent`。可选经 FRP 单独转发，不走 Gateway |
@@ -125,10 +125,12 @@ Gateway 跟随 StrataLab 进程运行：退出 StrataLab 后，公网 API 也不
 - `Authorization: Bearer <Key>` 或 `X-API-Key` 鉴权；支持多个命名 Key，永久删除后立即失效，历史审计保留。
 - 每个 Key 可单独设置“禁用思考”。启用后 Gateway 强制覆盖客户端思考参数：OpenAI 使用 `reasoning_effort: "none"`，Anthropic 使用 `thinking: {"type": "disabled"}`；其他 Key 不受影响。
 - 每个 Key 有独立每日额度。界面可选择“无限”、M tokens、人民币或美元；API 中 token 额度的 `null` 表示不限，数字 `0` 表示真实零额度。金额使用 `daily_money: {currency: CNY|USD, amount}`，`null` 表示不限，任一额度达到即拒绝请求。旧配置中代表不限的 `0` 会自动迁移为 `null`；所有额度均在“密钥”页按 Key 独立管理。
-- 金额按 DeepSeek Flash 官方峰值价计算：美元输入缓存命中 $0.006/M、未命中 $0.3/M、输出 $1.2/M；人民币分别为 0.04 元/M、2 元/M、8 元/M。两种货币分别按官方报价计算，不做汇率换算。
+- 审计金额按“概览 → API 等价节省”中选择的价格基准估算，并在每条记录里保存 `pricing_id`、`pricing_version` 和完整费率快照；以后改价或换基准不会改写历史记录。Key 的人民币/美元金额额度单独按固定 DeepSeek Flash 峰值价计算，不受展示价格切换影响。两种货币分别按官方报价，不做汇率换算。
 - 只允许 `GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/messages`，不代理管理 API、终端或任意路径。
-- `GET /v1/models` 列出本机分片完整的全部模型及加载状态，不要求引擎已启动。聊天请求的 `model` 可以是其中任意一个：Gateway 会先卸载之前的模型并加载目标模型，就绪后再转发；切换在单上游队列中串行执行，加载失败返回 503，未知模型返回 400。输出不能超过限额。OpenAI 同时接受 `max_tokens` 和 `max_completion_tokens`，两者都省略时应用 Gateway 上限；Anthropic 按协议要求 `max_tokens` 必填。
+- `GET /v1/models` 列出本机分片完整的全部模型及加载状态，不要求引擎已启动。聊天请求的 `model` 可以是其中任意一个：Gateway 会先停掉当前引擎、加载目标模型，就绪后再转发；切换在单上游队列中串行执行，同一时刻只有一个切换，后到的请求排在切换锁后面。切换失败返回 503 并给出原因（旧引擎停不下来、模型文件未就绪、加载超时），不会把请求挂在“永远等不到”的模型上；未知模型返回 400。输出不能超过限额。OpenAI 同时接受 `max_tokens` 和 `max_completion_tokens`，两者都省略时应用 Gateway 上限；Anthropic 按协议要求 `max_tokens` 必填。
 - 模型页的“游戏低占用模式”使用 Qwen3.6-35B-A3B UD-Q4_K_XL、64K 上下文、CPU 视觉编码器和单请求槽位，并为游戏预留 8 GiB 显存。启用后所有 Gateway 聊天请求固定路由到该模型，单次输出最多 32768 tokens；模式切换先停止接收新请求并等待已接收请求完成，再卸载旧模型。退出后恢复进入模式前的模型。审计同时保存客户端请求模型、实际执行模型和低占用标记。
+- 所有模型档位启动时都统一追加 `vram-reserve-mib=500`，目标保留 500 MiB 显存；支持自动专家缓存的模型按启动时的实际空闲显存分配缓存。该设置由启动流程统一应用，不会被 `profiles.json` 的自定义 `extra` 覆盖。
+- “Swift G8 DFlash2”档位使用 Swift 1.5 IQ3_S G8 权重、256K、单请求和 CPU 视觉。启动器认为 DFlash2 仅适用于原 Qwen，因此该档位由 StrataLab 生成独立的 `serve.server` 配置并强制使用 DFlash2；固定 `--draft-conf 0.8 --spec 8`，调优实测 decode 中位约 102 tok/s、草稿接受率约 96%。健康检查模型名为 `qwen3.8-flash-next-iq3_s_g8`，与 Balanced 分开识别、记录日志和停止进程。
 - 默认请求体最大 4 MiB、30 请求/分钟、单次输出最多 8192 tokens。
 - Gateway 上游并发数跟随当前运行档位的 `parallel` 自动设置：Fast、Balanced、Game 均为 1。等待队列分为短上下文和长上下文两类，默认长文阈值为 32768 tokens。每个请求按“目标模型离线 tokenizer 计算的输入 tokens + `max_tokens`”计入队列；计数复用模型包的 chat template、系统消息、工具定义和控制 token，无需启动引擎，tokenizer 无法加载时明确报错而不回退字节估算。
 - 短队列默认等待预算 262144 tokens，长队列默认 1048576 tokens，按等待请求的总上下文长度限流而不是按请求数。短、长任务按 2:1 调度；超过单请求预算、等待 token 预算或 30 秒排队超时返回 429。
@@ -139,7 +141,7 @@ Gateway 跟随 StrataLab 进程运行：退出 StrataLab 后，公网 API 也不
 
 ### 审计与隐私
 
-「公网」页显示今日/累计请求、token、拒绝数、活动与排队请求，以及最近 100 条审计记录。可以按 API Key 筛选记录和今日统计；每条记录只有时间、Key 名称与 ID、路由、模型、状态码、耗时、排队前计算的输入与输出预算 `context_tokens`、实际输入/缓存/输出 token、DeepSeek 峰价下的人民币与美元成本，以及错误类别。`context_tokens` 在 400/429/502 时也会尽量保留，不受可选内容审计的字符截断影响：
+「公网」页显示今日/累计请求、token、拒绝数、活动与排队请求，以及最近 100 条审计记录。可以按 API Key 筛选记录和今日统计；每条记录只有时间、Key 名称与 ID、路由、模型、状态码、耗时、排队前计算的输入与输出预算 `context_tokens`、实际输入/缓存/输出 token、按请求时价格基准估算的人民币与美元成本、价格版本，以及错误类别。`context_tokens` 在 400/429/502 时也会尽量保留，不受可选内容审计的字符截断影响：
 
 - 不记录完整 API Key。默认不保存提示词、消息或生成内容；在设置页开启“本机记录提示词和生成内容”后，才会按请求 ID 保存这些内容。
 - 元数据、内容与图片都存放在同目录的 SQLite 文件 `strata-lab.db`（WAL 模式，标准库 `sqlite3`，无额外依赖）。元数据表按时间、Key、状态建了索引，按 Key 或时间筛选是查询而不是全表扫描。
@@ -219,7 +221,7 @@ Cursor CLI 没有单独的远程环境协议。客户端 `ssh strata-lab` 进来
 
 ## 服务统计是怎么来的
 
-统计**不是**只算本页发起的请求，而是直接解析引擎日志里的每行请求总结：
+统计**不是**只算本页发起的请求，而是直接解析引擎日志里的每行请求总结。范围可切三档：**全部档位**（所有 `*.engine.log` 合计，默认，含不经 Gateway 的直连 8080 请求）、**本档位**（当前模型那份日志）、**本次运行**（本次 `engine started` 之后）：
 
 ```
 strata serve: prompt 24 tokens = 17 reused + 7 read in 269 ms (26.0 tok/s),
@@ -232,11 +234,9 @@ strata serve: prompt 24 tokens = 17 reused + 7 read in 269 ms (26.0 tok/s),
 - **预填速度** = `read / 预填耗时`（引擎自己的算法，已排除缓存命中）
 - **生成速度** = `generated / 生成耗时`
 - **投机命中** = `drafts accepted / drafts`（MTP 草稿接受率）
-- **DeepSeek 等价节省**：美元 =（复用输入 × $0.006 + 未复用输入 × $0.3 + 生成输出 × $1.2）/ 1,000,000；
-  人民币 =（复用输入 × 0.04 元 + 未复用输入 × 2 元 + 生成输出 × 8 元）/ 1,000,000。
-  两种货币分别采用 DeepSeek Flash 的[官方美元峰值价](https://api-docs.deepseek.com/quick_start/pricing)和[官方人民币峰值价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing)，**不做汇率换算**；非峰值减半。
-  它表示相同 token 用量在 DeepSeek API 的估算费用，不是实际账单或净节省；不计硬件、电费、Search / Fetch 等其他费用。
-- 日志按字节偏移增量读取（只读新增部分），`engine started` 行会把「本次运行」清零
+- **API 等价节省**：可选择 Qwen3.8-Flash 北京（默认）、Qwen3.8-Flash 国际、DeepSeek V4.1 Flash 高峰或闲时四套官方单价。公式为（复用输入 × 缓存命中价 + 未复用输入 × 缓存未命中价 + 生成输出 × 输出价）/ 1,000,000；美元和人民币分别采用各自的官方报价，**不做汇率换算**。卡片默认按「全部档位」统计，因此包含直连 8080 的测试请求和所有历史档位。
+  该选择保存在 Gateway 配置中，并用于新审计记录的金额估算与概览卡片；每条记录固定保存请求时的价格快照。历史记录不回算。它表示相同 token 用量在所选 API 的估算费用，不是实际账单；不计硬件、电费、Search / Fetch 等其他费用。Key 的金额额度仍固定按 DeepSeek Flash 峰值价，避免价格展示影响限流和配额。
+- 日志按字节偏移增量读取（只读新增部分），`engine started` 行会把「本次运行」清零；「全部档位」按文件修改时间与大小缓存，只在某个日志变化时重扫该文件
 
 因为走的是引擎日志，**DSH / pi / Kimi Code 的请求也算在里**——这正是控制台看不到别人用量时的盲点。
 
@@ -353,7 +353,8 @@ strata serve: prompt 24 tokens = 17 reused + 7 read in 269 ms (26.0 tok/s),
   有控制台（哪怕隐藏）则继承、不开窗。实测同一脚本：`python.exe` 0 个新 conhost，`pythonw.exe` 3 个。
 - **引擎刚启动后的第一次请求很慢**（实测 5.1 tok/s、首字 4.6 秒），第二、三次回到 26 → 70 tok/s。
   这是专家缓存冷启动，不是配置问题。
-- 统计只读**当前模型对应的那份日志**（`launch\<model>-<ctx>k.engine.log`），换模型后「全部」也跟着换。
+- 统计范围：默认「全部档位」= 所有 `launch\*.engine.log` 合计，覆盖直连 8080 的请求；「本档位」只读当前模型那份日志，换模型后跟着换；「本次运行」只算最近一次 `engine started` 之后。数据库审计（`strata-lab.db`）只记经 Gateway 的请求，与卡片口径不同，不要互相核对。
+- **“无限排队”排障**：如果 `/api/gateway` 显示 `active=1` 但 `/slots` 里 `is_processing=false`、引擎日志也没有新请求，说明有一个卡住的槽位。用 `py-spy dump --pid <StrataLab pid>` 看栈：若停在 `ensure_engine_model`，就是请求在等换档。2026-11-24 修掉了三个成因：启动任务只有模型名确实等于目标档位才报 ready（以前旧引擎还活着也算成功，于是切换锁内空等 330 秒）；`stop_engine` 现在会在 `strata launch --stop` 失效时按 8080 监听 PID 兜底 `taskkill`，停不下来就直接判 failed；**取消切换**会杀掉正在加载的进程，若旧引擎已停就自动把原档位拉回来，等待切换的 API 请求在取消后立即返回 503，不再占着槽位。直接由 `serve.server` 启动的档位（如 G8）没有 `launch-*.json` 标记，`launch --stop` 本来就找不到它。恢复办法仍是重启 StrataLab，引擎不受影响。
 
 ## 横幅的两种状态
 

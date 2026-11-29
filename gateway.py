@@ -17,6 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from gateway_db import Store
+from pricing import (DEFAULT_ESTIMATE_PRICING, PRICING_PRESETS, QUOTA_PRICING,
+                     cost as pricing_cost, get_pricing, public_presets)
 
 
 DEFAULT_CONFIG = {
@@ -43,6 +45,7 @@ DEFAULT_CONFIG = {
     "low_resource_return_model": "",
     "low_resource_max_tokens": 32768,
     "low_resource_context_tokens": 65536,
+    "estimate_pricing": DEFAULT_ESTIMATE_PRICING,
 }
 
 LIMITS = {
@@ -141,6 +144,8 @@ def validate_config(data):
             raise ValueError(f"{key} 必须是最长 200 字符的字符串")
     if cfg["low_resource"] and not cfg["low_resource_model"]:
         raise ValueError("低占用模式必须指定目标模型")
+    if cfg["estimate_pricing"] not in PRICING_PRESETS:
+        raise ValueError("不支持的估算价格基准")
     for key, (low, high) in LIMITS.items():
         value = cfg[key]
         if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
@@ -359,10 +364,21 @@ class GatewayService:
         self.state = self._load_state()
         self.store = Store(self.app_dir / "strata-lab.db")
         self._import_legacy()
+        self._rebuild_state_from_audit()
         if self.config["keys"] and not self.state["key_days"]:
             today = self.state["days"].get(self._day())
             if today:
                 self.state["key_days"][self.config["keys"][0]["id"]] = {self._day(): dict(today)}
+
+    def _rebuild_state_from_audit(self):
+        totals = self.store.audit_totals()
+        if not totals["total_requests"]:
+            return
+        self.state["days"] = totals["days"]
+        self.state["key_days"] = totals["key_days"]
+        self.state["total_requests"] = totals["total_requests"]
+        self.state["total_tokens"] = totals["total_tokens"]
+        self._save_json(self.state_file, self.state)
 
     def _load_config(self):
         try:
@@ -386,6 +402,13 @@ class GatewayService:
                 blank.update(data)
             if not isinstance(blank.get("key_days"), dict):
                 blank["key_days"] = {}
+            for day in blank["days"].values():
+                day.setdefault("quota_cost_cny", day.get("cost_cny", 0))
+                day.setdefault("quota_cost_usd", day.get("cost_usd", 0))
+            for days in blank["key_days"].values():
+                for day in days.values():
+                    day.setdefault("quota_cost_cny", day.get("cost_cny", 0))
+                    day.setdefault("quota_cost_usd", day.get("cost_usd", 0))
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             pass
         return blank
@@ -515,8 +538,17 @@ class GatewayService:
                 "waiting": self.waiting,
                 "mode_changing": self.mode_changing,
                 "waiting_tokens": dict(self.queue_tokens),
+                "pricing_presets": public_presets(),
+                "pricing_version": (get_pricing(self.config["estimate_pricing"]) or {}).get("version"),
+                "quota_pricing": QUOTA_PRICING,
             })
             return cfg
+
+    def pricing_public(self):
+        with self.lock:
+            return {"estimate_pricing": self.config["estimate_pricing"],
+                    "quota_pricing": QUOTA_PRICING,
+                    "presets": public_presets()}
 
     def start(self):
         with self.lock:
@@ -659,7 +691,8 @@ class GatewayService:
         money = item["daily_money"]
         if money is not None:
             currency = money["currency"]
-            cost = float(day.get("cost_usd" if currency == "USD" else "cost_cny", 0))
+            key = "quota_cost_usd" if currency == "USD" else "quota_cost_cny"
+            cost = float(day.get(key, day.get("cost_usd" if currency == "USD" else "cost_cny", 0)))
             if cost >= money["amount"]:
                 symbol = "$" if currency == "USD" else "¥"
                 raise Reject(429, f"Key「{item['name']}」已达到今日金额额度 {symbol}{money['amount']:g}")
@@ -781,9 +814,17 @@ class GatewayService:
                          IMAGE_RETENTION_DAYS, IMAGES_MAX_TOTAL_BYTES)
 
     def _record(self, row, content=None):
+        quota_cny = pricing_cost(row.get("prompt_tokens"), row.get("cached_tokens"),
+                                 row.get("completion_tokens"), "CNY", QUOTA_PRICING)
+        quota_usd = pricing_cost(row.get("prompt_tokens"), row.get("cached_tokens"),
+                                 row.get("completion_tokens"), "USD", QUOTA_PRICING)
         with self.lock:
             day_name = self._day()
-            day = self.state["days"].setdefault(day_name, {"requests": 0, "rejected": 0, "tokens": 0})
+            day = self.state["days"].setdefault(
+                day_name, {"requests": 0, "rejected": 0, "tokens": 0,
+                           "quota_cost_cny": 0, "quota_cost_usd": 0})
+            day.setdefault("quota_cost_cny", day.get("cost_cny", 0))
+            day.setdefault("quota_cost_usd", day.get("cost_usd", 0))
             day["requests"] = int(day.get("requests", 0)) + 1
             if row["status"] >= 400:
                 day["rejected"] = int(day.get("rejected", 0)) + 1
@@ -791,6 +832,8 @@ class GatewayService:
             day["tokens"] = int(day.get("tokens", 0)) + tokens
             day["cost_cny"] = float(day.get("cost_cny", 0)) + float(row.get("cost_cny") or 0)
             day["cost_usd"] = float(day.get("cost_usd", 0)) + float(row.get("cost_usd") or 0)
+            day["quota_cost_cny"] = float(day.get("quota_cost_cny", 0)) + quota_cny
+            day["quota_cost_usd"] = float(day.get("quota_cost_usd", 0)) + quota_usd
             self.state["total_requests"] = int(self.state.get("total_requests", 0)) + 1
             self.state["total_tokens"] = int(self.state.get("total_tokens", 0)) + tokens
             for old in sorted(self.state["days"])[:-62]:
@@ -798,13 +841,19 @@ class GatewayService:
             key_id = row.get("key_id")
             if key_id and key_id != "—":
                 key_days = self.state["key_days"].setdefault(key_id, {})
-                key_day = key_days.setdefault(day_name, {"requests": 0, "rejected": 0, "tokens": 0})
+                key_day = key_days.setdefault(
+                    day_name, {"requests": 0, "rejected": 0, "tokens": 0,
+                               "quota_cost_cny": 0, "quota_cost_usd": 0})
+                key_day.setdefault("quota_cost_cny", key_day.get("cost_cny", 0))
+                key_day.setdefault("quota_cost_usd", key_day.get("cost_usd", 0))
                 key_day["requests"] = int(key_day.get("requests", 0)) + 1
                 if row["status"] >= 400:
                     key_day["rejected"] = int(key_day.get("rejected", 0)) + 1
                 key_day["tokens"] = int(key_day.get("tokens", 0)) + tokens
                 key_day["cost_cny"] = float(key_day.get("cost_cny", 0)) + float(row.get("cost_cny") or 0)
                 key_day["cost_usd"] = float(key_day.get("cost_usd", 0)) + float(row.get("cost_usd") or 0)
+                key_day["quota_cost_cny"] = float(key_day.get("quota_cost_cny", 0)) + quota_cny
+                key_day["quota_cost_usd"] = float(key_day.get("quota_cost_usd", 0)) + quota_usd
                 for old in sorted(key_days)[:-62]:
                     key_days.pop(old, None)
             record = None
@@ -1082,7 +1131,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             try:
                 gateway._check_quota(key_id)
                 if self.command == "POST":
-                    gateway.ensure_model(model)
+                    data["model"] = gateway.ensure_model(model)
                 status = self._forward(self.command, path, data, stream, usage, content)
             finally:
                 gateway._leave_queue()
@@ -1117,9 +1166,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
             prompt = int(usage.get("prompt") or 0)
             completion = int(usage.get("completion") or 0)
             cached = min(prompt, max(0, int(usage.get("cached") or 0)))
-            uncached = max(0, prompt - cached)
-            cost_usd = (cached * 0.006 + uncached * 0.3 + completion * 1.2) / 1000000
-            cost_cny = (cached * 0.04 + uncached * 2 + completion * 8) / 1000000
+            pricing_id = gateway.config["estimate_pricing"]
+            preset = get_pricing(pricing_id) or {}
+            cost_usd = pricing_cost(prompt, cached, completion, "USD", pricing_id)
+            cost_cny = pricing_cost(prompt, cached, completion, "CNY", pricing_id)
             gateway._record({
                 "id": audit_id,
                 "ts": time.time(),
@@ -1139,6 +1189,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "total_tokens": prompt + completion,
                 "cost_cny": cost_cny,
                 "cost_usd": cost_usd,
+                "pricing_id": pricing_id,
+                "pricing_version": preset.get("version"),
+                "pricing_json": json.dumps(preset, ensure_ascii=False, separators=(",", ":")),
                 "stream": stream,
                 "error": error,
             }, content)
