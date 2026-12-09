@@ -106,26 +106,6 @@ HF_REPO = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
 VRAM_RESERVE_MIB = 500
 
 DEFAULT_PROFILES = {
-    "fast": {
-        "title": "IQ3_XXS", "model_label": "IQ3_XXS · 3.2 bit",
-        "family": "qwen", "model": "iq3_xxs", "path": str(MODELS_ROOT / "IQ3_XXS"),
-        "served_id": "qwen3.8-flash-next-iq3_xxs",
-        "ctx": 262144, "kv": "k8v4", "vision": "cpu", "parallel": 1, "extra": [],
-        "desc": "日常主力。42.9 GB 专家全驻留内存，速度最快。",
-        "speed": "实测 decode 60–78 tok/s · 预填 ~1550 tok/s",
-        "shard": ["Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 47039860096],
-        "repo_dir": "IQ3_XXS",
-    },
-    "balanced": {
-        "title": "IQ3_S", "model_label": "IQ3_S · 3.5 bit",
-        "family": "qwen", "model": "iq3_s", "path": str(MODELS_ROOT / "IQ3_S"),
-        "served_id": "qwen3.8-flash-next-iq3_s",
-        "ctx": 262144, "kv": "k8v4", "vision": "cpu", "parallel": 1, "extra": [],
-        "desc": "质量与速度兼顾。官方评测打平满血，50.3 GB 专家池需全驻留。",
-        "speed": "实测 decode ~67 tok/s · 预填 ~1428 tok/s",
-        "shard": ["Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 54817524224],
-        "repo_dir": "IQ3_S",
-    },
     "g8": {
         "title": "Swift G8 DFlash2", "model_label": "Swift IQ3_S G8 · DFlash2",
         "family": "swift", "model": "iq3_s_g8", "token_model": "swift-iq3_s",
@@ -138,21 +118,17 @@ DEFAULT_PROFILES = {
         "shard": ["Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 45126424416],
         "repo_dir": "Swift-IQ3_S_G8",
     },
-    "game": {
-        "title": "35B-A3B Q4", "model_label": "Qwen3.6-35B-A3B · Q4",
-        "family": "qwen36", "model": "ud-q4_k_xl",
-        "token_model": "qwen36-ud-q4_k_xl",
-        "path": str(MODELS_ROOT / "qwen36-UD-Q4_K_XL"),
-        "served_id": "qwen3.6-35b-a3b-ud-q4_k_xl",
-        "engine_id": "qwen3.6-35b-a3b-ud-q4_k_xl",
-        "ctx": 65536, "kv": "", "vision": "cpu", "parallel": 1,
-        "extra": ["--set", "expert-vram=5.0"],
-        "desc": "游戏低占用模式。35B 总参数、约 3B 激活，64K 上下文，CPU 视觉，单请求运行，预留 8 GiB 显存。",
-        "speed": "22.9 GB 权重 · 资源占用远低于 Flash-Next",
-        "shard": ["Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf", 22853663008],
-        "repo": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF",
-        "download_url": ("https://modelscope.cn/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/"
-                         "resolve/master/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"),
+    "qwen4": {
+        "title": "Qwen4 35B Compact", "model_label": "Qwen4-35B-A3B Compact · 512K",
+        "family": "qwen4-35b-a3b", "model": "Compact",
+        "token_model": "qwen4-35b-a3b-compact",
+        "path": str(DATA / "models" / "qwen4-35b-a3b"),
+        "served_id": "qwen4-35b-a3b-compact",
+        "ctx": 524288, "kv": "int8", "vision": "cpu", "parallel": 1,
+        "qwen4_launch": True,
+        "shard": ["Qwen4-35B-A3B-Compact.strata", 11489329152],
+        "desc": "Qwen4-35B-A3B Compact（约 4-bit），512K 上下文，DFlash2，q4-lite 引擎。",
+        "speed": "实测 decode 143 tok/s · 代码场景 233 tok/s",
     },
 }
 
@@ -445,6 +421,9 @@ def profile_matches_runtime(profile, current):
         return False
     if int(profile.get("ctx", 262144)) != int(current.get("max_context") or 0):
         return False
+    if profile.get("qwen4_launch"):
+        # started through `strata launch`, which keeps no per-profile run config to compare against
+        return True
     if runtime_parallel(profile) != int(profile.get("parallel", 1)):
         return False
     desired = profile_expert_vram(profile)
@@ -460,6 +439,12 @@ def sync_gateway_slots(current=None):
     profile = next((item for item in PROFILES.values()
                     if profile_matches_runtime(item, current)), None)
     GATEWAY.set_active_slots(int(profile.get("parallel", 1)) if profile else 1)
+    ctx = int((current or {}).get("max_context") or 0)
+    if ctx:
+        targets = {"long_queue_tokens": max(1048576, ctx * 4),
+                   "short_queue_tokens": max(262144, ctx // 2)}
+        if any(GATEWAY.config.get(key) != value for key, value in targets.items()):
+            GATEWAY.configure(targets)
 
 
 def ready(pid):
@@ -1627,6 +1612,14 @@ def start_engine(pid, force=False):
             except (OSError, RuntimeError, ValueError) as exc:
                 finish(job, "failed", f"G8 DFlash2 配置失败：{exc}")
                 return
+        elif p.get("qwen4_launch"):
+            launch_cwd = None
+            args = [str(STRATA_CMD), "launch",
+                    "--family", p["family"], "--model", p["model"],
+                    "--context", f"{int(p.get('ctx', 524288)) // 1024}k",
+                    "--kv", p.get("kv", "int8"), "--vision", p.get("vision", "cpu"),
+                    "--drafting", "dflash2", "--parallel", str(int(p.get("parallel", 1))),
+                    "--port", "8080", "--no-tui", "--yes"]
         else:
             launch_cwd = None
             args = [str(STRATA_CMD), "launch",
@@ -1747,41 +1740,8 @@ def ensure_engine_model(served_id):
 def set_low_resource(enabled):
     if not isinstance(enabled, bool):
         raise ValueError("enabled 必须是布尔值")
-    if enabled == GATEWAY.config["low_resource"]:
-        return GATEWAY.public()
-    low_model = PROFILES["game"]["served_id"]
-    current = health() or {}
-    current_profile = next((profile for profile in PROFILES.values()
-                            if profile_matches_runtime(profile, current)), None)
-    current_model = (current_profile["served_id"] if current_profile
-                     else current.get("model", "") if current.get("loaded") else "")
-    if enabled:
-        target = low_model
-        return_model = (current_model if current_model and current_model != low_model
-                        else GATEWAY.config["low_resource_return_model"]
-                        or PROFILES["balanced"]["served_id"])
-    else:
-        target = (GATEWAY.config["low_resource_return_model"]
-                  or PROFILES["balanced"]["served_id"])
-        return_model = ""
-    target_pid = next((pid for pid, profile in PROFILES.items()
-                       if profile["served_id"] == target), None)
-    if target_pid is None or not ready(target_pid)[0]:
-        raise RuntimeError("目标模型文件未就绪")
-    previous = {key: GATEWAY.config[key] for key in
-                ("low_resource", "low_resource_model", "low_resource_return_model")}
-    GATEWAY.begin_mode_change()
-    try:
-        GATEWAY.configure({"low_resource": enabled, "low_resource_model": low_model,
-                           "low_resource_return_model": return_model})
-        try:
-            ensure_engine_model(target)
-        except Exception:
-            GATEWAY.configure(previous)
-            raise
-    finally:
-        GATEWAY.end_mode_change()
-    return GATEWAY.public()
+    raise RuntimeError("游戏低占用模式已移除（Qwen3.6 档位与模型已清理）")
+
 
 
 def gateway_model_guard(served_id):
@@ -2417,8 +2377,8 @@ class Handler(BaseHTTPRequestHandler):
                     if key in ("ctx", "parallel"):
                         if isinstance(value, bool) or not isinstance(value, int):
                             return self.reply({"ok": False, "error": f"{key} 必须是整数"}, 400)
-                        if key == "ctx" and not (1024 <= value <= 262144 and value % 1024 == 0):
-                            return self.reply({"ok": False, "error": "ctx 必须是 1024–262144 之间的 1024 倍数"}, 400)
+                        if key == "ctx" and not (1024 <= value <= 1048576 and value % 1024 == 0):
+                            return self.reply({"ok": False, "error": "ctx 必须是 1024–1048576 之间的 1024 倍数"}, 400)
                         if key == "parallel" and not 1 <= value <= 4:
                             return self.reply({"ok": False, "error": "parallel 必须在 1–4 之间"}, 400)
                     elif key == "kv" and value not in ("k8v4", "int8", "q4_0"):

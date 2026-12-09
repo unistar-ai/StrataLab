@@ -1,7 +1,9 @@
 """Offline token counting with the model packs' own tokenizer and chat template."""
 
 import json
+import re
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -33,9 +35,22 @@ class TokenCounter:
         token_types = json.loads((root / "token_type.json").read_text(encoding="utf-8"))
         meta = json.loads((root / "tokenizer.json").read_text(encoding="utf-8"))
         from frontend import ChatTemplate
+        template_path = root / "chat_template.jinja"
+        source = template_path.read_text(encoding="utf-8")
+        compatible = re.sub(r"\{%(-?)\s*generation\s*(-?)%\}",
+                            lambda match: f"{{%{match[1]} if true {match[2]}%}}", source)
+        compatible = re.sub(r"\{%(-?)\s*endgeneration\s*(-?)%\}",
+                            lambda match: f"{{%{match[1]} endif {match[2]}%}}", compatible)
+        if compatible == source:
+            template = ChatTemplate(template_path)
+        else:
+            with tempfile.TemporaryDirectory() as directory:
+                compatible_path = Path(directory) / "chat_template.jinja"
+                compatible_path.write_text(compatible, encoding="utf-8")
+                template = ChatTemplate(compatible_path)
         loaded = (
             self._tokenizer_class(vocab, merges, token_types, meta["pre"], meta["special_ids"]),
-            ChatTemplate(root / "chat_template.jinja"),
+            template,
         )
         self.cache[model] = loaded
         return loaded

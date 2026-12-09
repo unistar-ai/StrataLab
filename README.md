@@ -68,7 +68,7 @@ Chromium 看到的是 1920×1040 DIP、`devicePixelRatio=2`，所以 1400×940 �
 | 页签 | 内容 |
 |---|---|
 | **概览** | 服务统计（已处理 / 复用 token、缓存效率，可切「全部档位 / 本档位 / 本次运行」）、平均速度（预填 / 生成 / MTP 投机命中）、API 端点（一键复制）、客户端接入清单、引擎信息卡（模型 / 上下文 / 槽位 / 采样 / 显存 / 内存）、5 分钟趋势、最近任务 |
-| **模型** | 游戏低占用模式开关、模型卡片（就绪度按真实字节）、磁盘扫描（`models` 下所有 gguf 目录、大小、是否残留分片）、补分片（hf-mirror 续传，写 `*.labpart`，字节校验通过才改名） |
+| **模型** | G8 与 Qwen4 模型卡片（就绪度按真实字节）、磁盘扫描（`models` 下所有 gguf 目录、大小、是否残留分片）、补分片（hf-mirror 续传，写 `*.labpart`，字节校验通过才改名） |
 | **终端** | 内置真终端（Windows ConPTY + xterm.js）：cmd / PowerShell / pi / Python 四个入口，直接在里面敲命令、跑 pi 的 TUI |
 | **调试** | 本机 SSH（`127.0.0.1:2222`，仅密钥）。Kimi Code 用远程环境，Cursor CLI 连上后运行 `agent`。可选经 FRP 单独转发，不走 Gateway |
 | **对话** | 直接和引擎聊天：思考强度、max_tokens、系统提示；流式输出，每条显示 tok/s、tokens、首字延迟；可中途停止 |
@@ -128,16 +128,16 @@ Gateway 跟随 StrataLab 进程运行：退出 StrataLab 后，公网 API 也不
 - 审计金额按“概览 → API 等价节省”中选择的价格基准估算，并在每条记录里保存 `pricing_id`、`pricing_version` 和完整费率快照；以后改价或换基准不会改写历史记录。Key 的人民币/美元金额额度单独按固定 DeepSeek Flash 峰值价计算，不受展示价格切换影响。两种货币分别按官方报价，不做汇率换算。
 - 只允许 `GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/messages`，不代理管理 API、终端或任意路径。
 - `GET /v1/models` 列出本机分片完整的全部模型及加载状态，不要求引擎已启动。聊天请求的 `model` 可以是其中任意一个：Gateway 会先停掉当前引擎、加载目标模型，就绪后再转发；切换在单上游队列中串行执行，同一时刻只有一个切换，后到的请求排在切换锁后面。切换失败返回 503 并给出原因（旧引擎停不下来、模型文件未就绪、加载超时），不会把请求挂在“永远等不到”的模型上；未知模型返回 400。输出不能超过限额。OpenAI 同时接受 `max_tokens` 和 `max_completion_tokens`，两者都省略时应用 Gateway 上限；Anthropic 按协议要求 `max_tokens` 必填。
-- 模型页的“游戏低占用模式”使用 Qwen3.6-35B-A3B UD-Q4_K_XL、64K 上下文、CPU 视觉编码器和单请求槽位，并为游戏预留 8 GiB 显存。启用后所有 Gateway 聊天请求固定路由到该模型，单次输出最多 32768 tokens；模式切换先停止接收新请求并等待已接收请求完成，再卸载旧模型。退出后恢复进入模式前的模型。审计同时保存客户端请求模型、实际执行模型和低占用标记。
+- “Qwen4 35B Compact”档位使用 Qwen4-35B-A3B Compact 权重、512K 上下文、INT8 KV、DFlash2 和单请求槽位。离线计数显式使用 `qwen4-35b-a3b-compact` tokenizer 包，并兼容 Qwen4 模板中不产生文本的 `generation` 区块。
 - 所有模型档位启动时都统一追加 `vram-reserve-mib=500`，目标保留 500 MiB 显存；支持自动专家缓存的模型按启动时的实际空闲显存分配缓存。该设置由启动流程统一应用，不会被 `profiles.json` 的自定义 `extra` 覆盖。
-- “Swift G8 DFlash2”档位使用 Swift 1.5 IQ3_S G8 权重、256K、单请求和 CPU 视觉。启动器认为 DFlash2 仅适用于原 Qwen，因此该档位由 StrataLab 生成独立的 `serve.server` 配置并强制使用 DFlash2；固定 `--draft-conf 0.8 --spec 8`，调优实测 decode 中位约 102 tok/s、草稿接受率约 96%。健康检查模型名为 `qwen3.8-flash-next-iq3_s_g8`，与 Balanced 分开识别、记录日志和停止进程。
+- “Swift G8 DFlash2”档位使用 Swift 1.5 IQ3_S G8 权重、256K、单请求和 CPU 视觉。启动器认为 DFlash2 仅适用于原 Qwen，因此该档位由 StrataLab 生成独立的 `serve.server` 配置并强制使用 DFlash2；固定 `--draft-conf 0.8 --spec 8`，调优实测 decode 中位约 102 tok/s、草稿接受率约 96%。健康检查模型名为 `qwen3.8-flash-next-iq3_s_g8`，单独识别、记录日志和停止进程。
 - 默认请求体最大 4 MiB、30 请求/分钟、单次输出最多 8192 tokens。
-- Gateway 上游并发数跟随当前运行档位的 `parallel` 自动设置：Fast、Balanced、Game 均为 1。等待队列分为短上下文和长上下文两类，默认长文阈值为 32768 tokens。每个请求按“目标模型离线 tokenizer 计算的输入 tokens + `max_tokens`”计入队列；计数复用模型包的 chat template、系统消息、工具定义和控制 token，无需启动引擎，tokenizer 无法加载时明确报错而不回退字节估算。
-- 短队列默认等待预算 262144 tokens，长队列默认 1048576 tokens，按等待请求的总上下文长度限流而不是按请求数。短、长任务按 2:1 调度；超过单请求预算、等待 token 预算或 30 秒排队超时返回 429。
+- Gateway 上游并发数跟随当前运行档位的 `parallel` 自动设置：G8、Qwen4 均为 1。等待队列分为短上下文和长上下文两类，默认长文阈值为 32768 tokens。每个请求按“目标模型离线 tokenizer 计算的输入 tokens + `max_tokens`”计入队列；计数复用模型包的 chat template、系统消息、工具定义和控制 token，无需启动引擎，tokenizer 无法加载时明确报错而不回退字节估算。
+- 队列预算随当前模型上下文调整：短队列至少为 262144 tokens，长队列至少为 1048576 tokens；512K 档位分别为 262144 和 2097152 tokens。按等待请求的总上下文长度限流而不是按请求数，短、长任务按 2:1 调度；超过单请求预算、等待 token 预算或排队超时返回 429。排队超时默认 30 秒，可在 1–300 秒内配置。
 - 支持 OpenAI 与 Anthropic 的非流式响应和 SSE；流式响应逐行刷新，不在 Gateway 缓冲完整内容。
 - 全局和每个 Key 的用量都持久化到 `gateway-state.json`，重启后不清零；旧单 Key 配置自动迁移为“主 Key”。
 
-远程客户端的 `max_tokens` 也必须遵守限额；例如 DSH/Pi 若配置为 32768，需要在客户端调低，或在设置页提高 Gateway 上限（最高 32768）。
+远程客户端的 `max_tokens` 也必须遵守限额；例如 DSH/Pi 若配置为 33792，需要在客户端调低，或在设置页提高 Gateway 上限（最高 131072）。
 
 ### 审计与隐私
 

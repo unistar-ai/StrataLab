@@ -437,13 +437,6 @@
       <div class="tools"><span class="mute" id="scan-tag">—</span></div>
     </div>
     <div class="card">
-      <h2>游戏低占用模式 <span class="hint" id="mode-state">读取中…</span></h2>
-      <div class="muted">所有 Gateway 请求固定路由到 Qwen3.6-35B-A3B Q4，64K 上下文、最多 32K 输出，CPU 视觉，为游戏预留 8 GiB 显存。切换会等待已接收请求完成。</div>
-      <div class="btnrow" style="margin-top:12px">
-        <button class="primary" id="mode-toggle" onclick="toggleLowResource()">进入低占用模式</button>
-      </div>
-    </div>
-    <div class="card">
       <h2>模型 <span class="hint">启动会占满显存，40–90 秒</span></h2>
       <div class="profiles" id="model-profiles"></div>
     </div>
@@ -934,7 +927,7 @@ function openTab(name){
   document.querySelectorAll(".tab").forEach(t => t.classList.toggle("on", t.id === "tab-" + name));
   try { history.replaceState(null, "", "#" + name); } catch {}
   if (name === "dash") loadLive();
-  if (name === "models") { loadScan(); loadLowResource(); }
+  if (name === "models") { loadScan();  }
   if (name === "term") termEnter();
   if (name === "debug") loadDebug();
   if (name === "history") loadHistory();
@@ -1710,42 +1703,9 @@ async function loadLogs(force){
 }
 
 /* ------------------------------------------------------------------ gateway */
-function renderLowResource(g){
-  S.lowResource = g;
-  const enabled = !!g.low_resource;
-  const changing = !!g.mode_changing || !!S.modeChanging;
-  const game = S.status && (S.status.profiles || []).find(p => p.id === "game");
-  $("mode-state").textContent = changing ? "正在等待请求并切换模型…"
-    : (enabled ? "已启用 · 35B-A3B Q4 · " + Math.round((g.low_resource_context_tokens || 65536)/1024) + "K" : "未启用");
-  const button = $("mode-toggle");
-  button.textContent = enabled ? "退出低占用模式" : (game && !game.ready ? "模型未就绪" : "进入低占用模式");
-  button.disabled = changing || (!enabled && game && !game.ready);
-}
-async function loadLowResource(){
-  try { renderLowResource((await api("/api/gateway")).gateway); }
-  catch { $("mode-state").textContent = "读取失败"; }
-}
-async function toggleLowResource(){
-  const enabled = !(S.lowResource && S.lowResource.low_resource);
-  if (enabled && !confirm("将等待已接收请求完成，卸载当前模型并加载 35B-A3B Q4。确定进入游戏低占用模式吗？")) return;
-  S.modeChanging = true;
-  if (S.lowResource) renderLowResource(S.lowResource);
-  try {
-    const r = await api("/api/mode", { method:"POST", body:JSON.stringify({ enabled:enabled }) });
-    renderLowResource(r.gateway);
-    toast(enabled ? "已进入游戏低占用模式" : "已恢复普通模式");
-    await loadStatus();
-  } catch (e){ toast(e.message, true); }
-  finally {
-    S.modeChanging = false;
-    if (S.lowResource) renderLowResource(S.lowResource);
-  }
-}
-
 function renderGateway(data){
   S.gateway = data;
   const g = data.gateway, today = data.today || {};
-  renderLowResource(g);
   $("gateway-audit-note").textContent = "FRP 只转发 Gateway，不要直接转发引擎 8080。本机 Gateway 只监听 127.0.0.1；公网 HTTPS 由云服务器提供。"
     + (g.store_content ? "本机记录提示词和生成内容；不保存 API Key。" : "审计不保存 API Key、提示词或生成内容。");
   const state = $("gateway-state");
@@ -2355,7 +2315,7 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) beat
 window.addEventListener("focus", beat);
 
 loadStatus().catch(e => toast("状态读取失败: " + e.message, true));
-loadLowResource();
+
 loadStats();
 loadMetrics();
 (() => {
@@ -2368,7 +2328,6 @@ setInterval(loadLive, 500);
 setInterval(() => loadStatus().catch(() => {}), 5000);
 setInterval(() => loadStats(), 4000);
 setInterval(() => { if (S.tab === "dash") loadMetrics(); }, 3000);
-setInterval(() => { if (S.tab === "models") loadLowResource(); }, 3000);
 setInterval(() => { if (S.tab === "gateway") { loadGateway(); loadFrp(); } }, 4000);
 setInterval(() => { if (S.tab === "debug") loadDebug(); }, 4000);
 setInterval(() => { if (S.tab === "logs") loadLogs(); }, 8000);
